@@ -9,7 +9,6 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 
 TARGET_IDS = {"player": 1, "ball": 3}
 TARGET_NAMES = {"player": "球员", "ball": "篮球"}
-ID_TO_TARGET = {value: key for key, value in TARGET_IDS.items()}
 COLORS = {
     "player": (52, 211, 80),
     "ball": (255, 210, 50),

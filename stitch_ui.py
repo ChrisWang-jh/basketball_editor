@@ -7,9 +7,9 @@ import importlib
 import sys
 from pathlib import Path
 
-from basketeditor.models import REPO_DIR
-from basketeditor.network import configure_local_proxy_bypass
-from basketeditor.stitch_ui import create_stitch_interface
+from scripts.models import REPO_DIR
+from scripts.network import configure_local_proxy_bypass
+from scripts.stitch_ui import create_stitch_interface
 
 
 def parse_args() -> argparse.Namespace:

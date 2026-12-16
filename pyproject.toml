@@ -1,11 +1,39 @@
+[project]
+name = "basketeditor"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "gradio>=5.49,<6",
+    "huggingface-hub<1",
+    "numpy>=1.26,<2",
+    "opencv-python-headless>=4.8,<4.12",
+    "pillow>=10.1,<12",
+    "torch==2.8.0",
+    "torchvision==0.23.0",
+    "sam3",
+    "einops",
+    "psutil",
+    "pycocotools",
+    "scipy",
+    "setuptools<81", # SAM 3 imports pkg_resources.
+]
+
+[dependency-groups]
+dev = ["ruff>=0.11"]
+
+[tool.uv.sources]
+sam3 = { path = "third_party/sam3", editable = true }
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 88
-cache-dir = "outputs/.cache/ruff"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-cache_dir = "outputs/.cache/pytest"

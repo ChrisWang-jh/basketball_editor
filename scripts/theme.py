@@ -46,6 +46,14 @@ body, .gradio-container { background:var(--be-paper) !important; color:var(--be-
 .gradio-container .form { background:transparent !important; border-color:var(--be-line) !important; border-radius:12px !important; }
 .gradio-container .block > .wrap { border-color:var(--be-line); }
 .be-subtle .prose, .be-subtle p { font-size:12px !important; line-height:1.6 !important; }
+#be-run-status { overflow-wrap:anywhere; }
+#be-run-status .wrap:has(.progress-level) { position:relative !important; }
+#be-run-status .wrap:has(.progress-level) + .pending { display:none; }
+#be-run-status .progress-text { position:static; transform:none; }
+#be-run-status .progress-level-inner { font-family:inherit; font-size:13px; line-height:1.6; margin:5px 0; text-align:left; width:100%; }
+#be-run-status .progress-bar-wrap { width:100%; height:7px; border-radius:5px; overflow:hidden; }
+#be-run-status .progress-bar { background:#738465; }
+#be-ball-gaps { background:#fff9ed !important; padding:10px !important; border-radius:12px; }
 .be-accordion { border:1px solid var(--be-line) !important; border-radius:12px !important; background:transparent !important; padding:0 !important; }
 .be-accordion > .label-wrap { padding:12px !important; }
 .be-accordion > div:not(.wrap) { padding:0 12px 12px; }

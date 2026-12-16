@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 from itertools import pairwise
@@ -112,7 +113,7 @@ def overlay_masks(
     cv2: Any,
     alpha: float = 0.35,
 ) -> Any:
-    """以半透明颜色叠加 SAM2 当前帧分割结果，并绘制边界。"""
+    """以半透明颜色叠加 SAM 3 当前帧分割结果，并绘制边界。"""
     result = image.copy()
     for target in COLORS:
         mask = masks.get(target)
@@ -139,14 +140,14 @@ def draw_annotations_and_masks(
     np: Any,
     cv2: Any,
 ) -> Any:
-    """先画 SAM2 掩码，再把正/负提示点画在最上层。"""
+    """先画 SAM 3 掩码，再把正/负提示点画在最上层。"""
     return draw_annotations(
         overlay_masks(image, masks, np, cv2), frame_idx, annotations, cv2
     )
 
 
-def extract_tracking_frames(info: VideoInfo, directory: Path, cv2: Any) -> list[int]:
-    """为 SAM2 抽取按数字排序的临时帧。"""
+def scan_video(info: VideoInfo, cv2: Any, progress=None) -> list[int]:
+    """Find shot boundaries and verify the frame count without writing JPEGs."""
     capture = cv2.VideoCapture(info.path)
     written = 0
     previous = None
@@ -173,12 +174,12 @@ def extract_tracking_frames(info: VideoInfo, directory: Path, cv2: Any) -> list[
                 if difference > 0.25 and histogram_change > 0.55:
                     cuts.append(written)
             previous = small, histogram
-            file_path = directory / f"{written:08d}.jpg"
-            if not cv2.imwrite(str(file_path), image, [cv2.IMWRITE_JPEG_QUALITY, 95]):
-                raise RuntimeError(
-                    f"Could not write temporary tracking frame: {file_path}"
-                )
             written += 1
+            if progress and (written == 1 or written % 10 == 0):
+                progress(
+                    0.1 * min(1, written / info.frame_count),
+                    desc=f"OpenCV 解码与切镜检测 · {written}/{info.frame_count} 帧",
+                )
     finally:
         capture.release()
     if written == 0:
@@ -188,6 +189,83 @@ def extract_tracking_frames(info: VideoInfo, directory: Path, cv2: Any) -> list[
     info.frame_count = written
     info.duration = written / info.fps
     return cuts
+
+
+def video_frames(info, order, cv2):
+    """Stream chronological ranges. For backwards reads only seek once per block."""
+    cap = cv2.VideoCapture(info.path)
+    next_frame = 0
+    try:
+        for frames in order:
+            steps = range(0, len(frames), 64) if frames.step < 0 else [0]
+            for offset in steps:
+                block = frames[offset : offset + 64] if frames.step < 0 else frames
+                if not block:
+                    continue
+                start = min(block[0], block[-1])
+                if next_frame != start and not cap.set(cv2.CAP_PROP_POS_FRAMES, start):
+                    raise RuntimeError(f"无法定位第 {start} 帧")
+                next_frame = start
+                buffered = []
+                for i in range(start, start + len(block)):
+                    ok, bgr = cap.read()
+                    if not ok:
+                        raise RuntimeError(f"无法解码第 {i} 帧")
+                    next_frame += 1
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    if block.step > 0:
+                        yield i, rgb
+                    else:
+                        buffered.append((i, rgb))
+                yield from reversed(buffered)
+    finally:
+        cap.release()
+
+
+def video_encoder(device, width, height):
+    """Probe the actual output size once. FFmpeg can list NVENC without a driver."""
+    software = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads", "6"]
+    if not device.startswith("cuda"):
+        return software
+    gpu = device.partition(":")[2] or "0"
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    if visible[0] and int(gpu) < len(visible):
+        gpu = visible[int(gpu)]
+    if not gpu.isdigit():
+        return software
+    hardware = [
+        "-c:v",
+        "h264_nvenc",
+        "-gpu",
+        gpu,
+        "-preset",
+        "p3",
+        "-rc",
+        "vbr",
+        "-cq",
+        "18",
+        "-b:v",
+        "0",
+    ]
+    probe = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=size={width}x{height}",
+            "-frames:v",
+            "1",
+            *hardware,
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+    )
+    return hardware if probe.returncode == 0 else software
 
 
 def read_frame_timestamps(info: VideoInfo) -> None:
@@ -232,12 +310,19 @@ def read_frame_timestamps(info: VideoInfo) -> None:
     info.duration = info.frame_times[-1] + last_delta
 
 
-def cut_clips(info: VideoInfo, clips: list[Clip], output_dir: Path) -> list[Path]:
+def cut_clips(
+    info: VideoInfo, clips: list[Clip], output_dir: Path, progress=None, encoder=None
+) -> list[Path]:
     """根据事件时间戳，调用 FFmpeg 从原视频裁剪片段。"""
     if clips and shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg was not found. Install it and add it to PATH.")
     output_files: list[Path] = []
     for index, current in enumerate(clips, 1):
+        if progress:
+            progress(
+                0.96 + 0.04 * (index - 1) / len(clips),
+                desc=f"FFmpeg 裁剪持球片段 · 第 {index}/{len(clips)} 段",
+            )
         start_time = info.frame_time(current.start_frame)
         end_time = info.frame_time(current.end_frame, end=True)
         output = output_dir / f"attack_{index:03d}.mp4"
@@ -259,8 +344,7 @@ def cut_clips(info: VideoInfo, clips: list[Clip], output_dir: Path) -> list[Path
             "0:a:0?",
             "-vf",
             "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v",
-            "libx264",
+            *(encoder or ["-c:v", "libx264"]),
             "-pix_fmt",
             "yuv420p",
             "-c:a",

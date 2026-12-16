@@ -1,20 +1,20 @@
-# Keep only application code, tests, dependency manifests and documentation.
+# Keep application code, dependency manifests and documentation.
 /*
 !/.gitignore
 !/.gitmodules
 !/README.md
 !/pyproject.toml
-!/requirements*.txt
+!/uv.lock
+!/.python-version
 !/run.py
 !/stitch_ui.py
-!/basketeditor/
 !/scripts/
-!/tests/
 !/third_party/
 
 # Model repositories are submodules; the parent stores only commit references.
 /third_party/*
 !/third_party/sam2
+!/third_party/sam3
 !/third_party/dinov3
 
 # Generated files are ignored even when tools write into source directories.
@@ -22,7 +22,6 @@ __pycache__/
 *.py[cod]
 .cache/
 .ruff_cache/
-.pytest_cache/
 .mypy_cache/
 *.egg-info/
 build/

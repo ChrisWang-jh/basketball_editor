@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 from .annotations import load_annotations, save_annotations
 from .models import REPO_DIR, TARGET_NAMES
-from .pipeline import run_pipeline
+from .pipeline import progress_reporter, run_pipeline
 from .replay import describe
-from .sam2 import Sam2Preview
+from .sam3 import Sam3Segmenter
 from .stitch_ui import create_clip_workspace
 from .theme import blocks, header, page_heading
-from .tracking import DINO_CHECKPOINT, DINO_REPO
+from .tracking import DINO_REPO
 from .video import (
     draw_annotations_and_masks,
     read_frame,
@@ -20,19 +22,37 @@ from .video import (
 )
 
 
+def ball_review(info, ball):
+    """List every gap, with long gaps first. Use source timestamps even for VFR."""
+    urgent, brief = [], []
+    for visible, group in groupby(ball, key=lambda p: p.visible):
+        if visible:
+            continue
+        start = end = next(group).frame_idx
+        for point in group:
+            end = point.frame_idx
+        begin = info.frame_time(start)
+        finish = info.frame_time(end, end=True)
+        duration = finish - begin
+        long = duration > 2.0 + 1e-6
+        label = ("优先复查 · " if long else "") + (
+            f"{begin:.2f}–{finish:.2f} 秒 · 缺球 {duration:.2f} 秒 · 第 {start}–{end} 帧"
+        )
+        (urgent if long else brief).append((label, start))
+    return urgent + brief, len(urgent)
+
+
 def create_interface(
     video_paths: list[Path],
     video_root: Path,
     checkpoint: Path,
-    model_config: str,
     device: str,
-    sam2_repo: Path | None,
     np: Any,
     cv2: Any,
     gr: Any,
     output_root: Path | None = None,
     dino_repo: Path = DINO_REPO,
-    dino_checkpoint: Path = DINO_CHECKPOINT,
+    dino_checkpoint: Path | None = None,
 ) -> Any:
     if not video_paths:
         raise ValueError("At least one video is required.")
@@ -40,7 +60,10 @@ def create_interface(
     indexes = {p: i for i, p in enumerate(paths)}
     info_cache = {}
     output_root = output_root or REPO_DIR / "outputs"
-    preview = Sam2Preview(checkpoint, model_config, device, sam2_repo, np)
+    mode = (
+        "SAM 3 + DINOv3" if dino_checkpoint is not None else "SAM 3（未启用外观核验）"
+    )
+    segmenter = Sam3Segmenter(checkpoint, device, np, cv2)
     # All callbacks that touch the shared predictor use the same concurrency group.
     serial = {"concurrency_id": "basketedit-model", "concurrency_limit": 1}
 
@@ -109,8 +132,8 @@ def create_interface(
         if operation == "negative":
             return "点一下不需要的区域，排除误选部分。"
         return {
-            "player": "点一下球员身体，选中你想追踪的人。",
-            "ball": "点在篮球上。画面模糊时，可以换一帧。",
+            "player": "点球员躯干。绿色只覆盖局部时，在同一帧未选中的身体部位再点一下。",
+            "ball": "点篮球中心作为外观参考。SAM 3 会在每一帧全图找球。",
         }[target]
 
     def render(path, index, state, show_preview=True):
@@ -121,10 +144,9 @@ def create_interface(
         masks = {}
         if show_preview:
             try:
-                masks = preview.predict(frame, index, annotations)
+                masks = segmenter.predict(frame, index, annotations)
             except Exception as exc:
                 # A failed model preview must never discard the user's click.
-                preview.release()
                 gr.Warning(f"分割预览暂不可用，标注仍已保留：{exc}")
         annotated = sorted({p["frame_idx"] for p in annotations})
         choices = [(f"第 {i} 帧 · {i / info.fps:.2f}s", i) for i in annotated]
@@ -167,7 +189,9 @@ def create_interface(
             *empty_results(),
         )
 
-    def click_image(target, operation, state, path, index, enabled, evt):
+    def click_image(
+        target, operation, state, path, index, enabled, evt, progress=gr.Progress()
+    ):
         if operation not in {"positive", "negative"}:
             raise gr.Error("请选择前景点或排除点。")
         x, y = (float(v) for v in evt.index)
@@ -185,7 +209,12 @@ def create_interface(
             "label": int(operation == "positive"),
         }
         state = commit(state, path, [*annotations, point])
+        report = progress_reporter(progress)
+        if enabled:
+            report(0, f"SAM 3 分割预览 · {TARGET_NAMES[target]} · 原片 #{index}")
         view = render(path, index, state, enabled)
+        if enabled:
+            report(1, f"标注画面已更新 · {TARGET_NAMES[target]} · 原片 #{index}")
         return view[0], state, view[3], "标注已自动保存。", view[5], view[6]
 
     click_image.__annotations__["evt"] = gr.SelectData
@@ -208,6 +237,7 @@ def create_interface(
             gr.update(visible=False),
             None,
             None,
+            gr.update(choices=[], value=None, visible=False),
             None,
             0,
             "",
@@ -220,7 +250,7 @@ def create_interface(
         )
 
     def inspect_frame(replay, index, offset=0):
-        if replay is None:
+        if replay is None or index is None:
             return (gr.skip(),) * 4
         video, tracks = replay
         i = min(max(round(index) + offset, 0), video.frame_count - 1)
@@ -242,16 +272,12 @@ def create_interface(
 
     def analyze(path, state, progress=gr.Progress()):
         annotations = get_annotations(state, path)
-        yield ("正在追踪球员和篮球…", *empty_results(), gr.update(interactive=False))
         try:
-            preview.release()
+            info = replace(get_info(path))
             output, tracks, clips = run_pipeline(
-                get_info(path),
+                info,
                 annotations,
-                checkpoint,
-                model_config,
-                device,
-                sam2_repo,
+                segmenter,
                 np,
                 cv2,
                 progress,
@@ -261,23 +287,33 @@ def create_interface(
             )
             video = read_video_info(output, cv2)
             replay = (video, tracks)
+            gaps, urgent = ball_review(info, tracks["ball"])
             counts = "，".join(
                 f"{name}选中 {sum(p.visible for p in tracks[target])} 帧"
                 for target, name in TARGET_NAMES.items()
             )
-            summary = f"共 {video.frame_count} 帧，{counts}。"
+            summary = f"共 {video.frame_count} 帧，{counts}。篮球使用逐帧全图检测。"
             summary += (
                 f"已裁剪 {len(clips)} 段持球片段。"
                 if clips
                 else "未找到持球片段，仍可查看全片回放。"
             )
+            if gaps:
+                summary += (
+                    f"\n\n**请复查 {len(gaps)} 段缺球画面**，可在回放中选择区间定位。"
+                )
+            if urgent:
+                warning = f"其中 {urgent} 段连续缺球超过 2 秒，请优先复查。"
+                gr.Warning(warning)
+                summary += f" **{warning}**"
             videos = [(f"片段 {i}", clip) for i, clip in enumerate(clips, 1)]
             first = clips[0] if clips else None
-            yield (
+            return (
                 summary,
                 gr.update(visible=True),
                 str(output),
                 replay,
+                gr.update(choices=gaps, value=None, visible=bool(gaps)),
                 *inspect_frame(replay, 0),
                 gr.update(visible=bool(clips)),
                 clips,
@@ -287,7 +323,8 @@ def create_interface(
                 start_state(annotations),
             )
         except Exception as exc:
-            yield (f"处理未完成。{exc}", *empty_results(), start_state(annotations))
+            print(f"处理未完成。{exc}", flush=True)
+            return (f"处理未完成。{exc}", *empty_results(), start_state(annotations))
 
     with blocks(gr, "BasketEdit · 篮球视频工作台") as demo:
         gr.HTML(header())
@@ -312,7 +349,7 @@ def create_interface(
             gr.HTML(
                 page_heading(
                     "追踪与裁剪",
-                    "选中球员和篮球，查看逐帧分割回放并剪出持球片段。",
+                    f"选中球员和篮球，查看逐帧回放并剪出持球片段。当前使用 {mode}。",
                 )
             )
             with gr.Row(equal_height=False, elem_classes=["be-workspace-row"]):
@@ -374,7 +411,7 @@ def create_interface(
                             )
                             jump_button = gr.Button("跳转 ↗", scale=1, min_width=65)
                     gr.HTML(
-                        '<p class="be-note">球员和篮球可以分开标记。出画后跟错目标时，在重现的清晰帧补标，再运行追踪。</p>'
+                        '<p class="be-note">球员和篮球可以分帧标记。球员按标记双向追踪，篮球逐帧全图检测。若有误选，可在清晰帧补标后重新运行。</p>'
                     )
 
                 with gr.Column(
@@ -435,9 +472,16 @@ def create_interface(
                 )
                 replay_state = gr.State(None)
                 inspected_index = gr.State(0)
+                gap_selector = gr.Dropdown(
+                    label="篮球缺失区间 · 选择后跳转到起始帧",
+                    elem_id="be-ball-gaps",
+                    choices=[],
+                    interactive=True,
+                    visible=False,
+                )
                 with gr.Row():
                     replay_video = gr.Video(
-                        label="SAM2 + DINO",
+                        label=mode,
                         interactive=False,
                         height=480,
                         elem_id="be-replay",
@@ -526,6 +570,7 @@ def create_interface(
             results_panel,
             replay_video,
             replay_state,
+            gap_selector,
             *inspect_outputs,
             clip_panel,
             result_files,
@@ -601,6 +646,7 @@ def create_interface(
                 preview_enabled,
             ],
             annotation_outputs,
+            show_progress_on=annotation_status,
             **serial,
         )
         undo_button.click(
@@ -643,9 +689,22 @@ def create_interface(
             **serial,
         )
         analysis_event = start_button.click(
+            lambda: ("正在准备追踪…", *empty_results(), gr.update(interactive=False)),
+            outputs=[*result_outputs, start_button],
+            show_progress="hidden",
+            **serial,
+        ).then(
             analyze,
             [video_selector, annotation_state],
             [*result_outputs, start_button],
+            show_progress_on=run_status,
+            **serial,
+        )
+        gap_selector.input(
+            inspect_frame,
+            [replay_state, gap_selector],
+            inspect_outputs,
+            show_progress="hidden",
             **serial,
         )
         replay_slider.input(

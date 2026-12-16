@@ -8,12 +8,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from basketeditor.models import REPO_DIR
-from basketeditor.network import configure_local_proxy_bypass
-from basketeditor.sam2 import configure_cpu_threads
-from basketeditor.tracking import DINO_CHECKPOINT, DINO_REPO
-from basketeditor.ui import create_interface
-from basketeditor.video import discover_videos
+from scripts.models import REPO_DIR
+from scripts.network import configure_local_proxy_bypass
+from scripts.sam3 import configure_cpu_threads
+from scripts.tracking import DINO_CHECKPOINT, DINO_REPO
+from scripts.ui import create_interface
+from scripts.video import discover_videos
 
 
 def load_runtime_libraries(cpu_threads: int = 4) -> tuple[Any, Any, Any]:
@@ -33,7 +33,7 @@ def load_runtime_libraries(cpu_threads: int = 4) -> tuple[Any, Any, Any]:
     if missing:
         raise RuntimeError(
             f"Missing runtime dependencies: {', '.join(missing)}. "
-            "Install them before starting the application."
+            "Run uv sync --locked before starting the application."
         )
     configure_cpu_threads()
     return loaded["numpy"], loaded["cv2"], loaded["gradio"]
@@ -46,29 +46,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "video_dir",
         type=Path,
-        help="Directory recursively containing basketball videos",
-    )
-    parser.add_argument(
-        "--sam2-repo",
-        type=Path,
-        default=REPO_DIR / "third_party" / "sam2",
-        help="Path to the cloned SAM2 repository",
+        nargs="?",
+        default=REPO_DIR / "assets",
+        help="Directory recursively containing basketball videos (default: assets)",
     )
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=REPO_DIR / "checkpoints" / "sam2.1_hiera_base_plus.pt",
-        help="SAM2 checkpoint path",
+        default=REPO_DIR / "checkpoints" / "sam3.pt",
+        help="SAM 3 checkpoint path",
     )
     parser.add_argument("--dino-repo", type=Path, default=DINO_REPO)
-    parser.add_argument("--dino-checkpoint", type=Path, default=DINO_CHECKPOINT)
     parser.add_argument(
-        "--model-config",
-        default="configs/sam2.1/sam2.1_hiera_b+.yaml",
-        help="SAM2 model config",
+        "--dino-checkpoint",
+        type=Path,
+        default=DINO_CHECKPOINT if DINO_CHECKPOINT.is_file() else None,
+        help="Optional DINOv3 ViT-S/16 checkpoint for appearance matching",
     )
     parser.add_argument(
-        "--device", default="auto", help="auto, cuda, cuda:N, cpu, or mps"
+        "--device",
+        default="auto",
+        help="auto, cuda:N, or comma-separated devices such as cuda:0,1,2",
     )
     parser.add_argument(
         "--cpu-threads",
@@ -91,18 +89,21 @@ def main() -> int:
         np, cv2, gr = load_runtime_libraries(args.cpu_threads)
         video_root = args.video_dir.expanduser().resolve()
         video_paths = discover_videos(video_root)
+        dino_checkpoint = (
+            args.dino_checkpoint.expanduser() if args.dino_checkpoint else None
+        )
+        if dino_checkpoint is not None and not dino_checkpoint.is_file():
+            raise FileNotFoundError(f"找不到 DINOv3 权重 {dino_checkpoint}")
         demo = create_interface(
             video_paths=video_paths,
             video_root=video_root,
             checkpoint=args.checkpoint.expanduser(),
-            model_config=args.model_config,
             device=args.device,
-            sam2_repo=args.sam2_repo.expanduser() if args.sam2_repo else None,
             np=np,
             cv2=cv2,
             gr=gr,
             dino_repo=args.dino_repo.expanduser(),
-            dino_checkpoint=args.dino_checkpoint.expanduser(),
+            dino_checkpoint=dino_checkpoint,
         )
         demo.queue(default_concurrency_limit=1).launch(
             server_name=args.host,

@@ -1,59 +1,76 @@
 # BasketEdit
 
-点选目标球员和篮球，查看全片逐帧分割回放，剪出可能持球的片段。无需标注篮筐。第二页可把片段按自选顺序拼成集锦。
+点选球员和篮球，查看逐帧追踪回放，剪出疑似持球片段。无需标记篮筐。
 
 ## 启动
 
-本机已配置 `basketedit` 环境。在仓库根目录执行以下命令。
+将视频放进 `assets/`，在仓库根目录执行 `uv run python run.py`。默认自动选卡，第一次使用会加载模型，之后复用。
 
-```bash
-conda activate basketedit
-python run.py src
-```
-
-打开 [本地工作台](http://127.0.0.1:16666)。多卡机器可以指定 `--device cuda:6`，默认使用当前 CUDA 设备。没有 CUDA 时依次尝试 MPS 和 CPU。远程使用可通过 SSH 转发 16666 端口。
-
-## 从点选到回放
-
-1. 选择录像，在第 0 帧或其他清晰帧分别点选球员身体和篮球。两者可标在不同帧。即时预览显示 SAM2 分割，误选时可对当前目标添加排除点。
-2. 点击 **追踪并剪辑**。SAM2 在每个镜头内传播分割结果。第一次标记前的画面会反向追踪。每个补标帧都会重置相应目标的追踪记忆。
-3. 查看 **全片追踪回放**。绿色是球员，黄色是篮球，额外的黄圈帮助定位小球。底部显示从 0 开始的帧号、原片时间和分割框中心坐标。坐标原点为原片左上角，横向向右、纵向向下，单位是像素。
-4. 暂停视频，或拖动右侧帧号，用 **上一帧** 和 **下一帧** 查看细节。**下一段漏球** 跳到下一个由选中变为未选中的位置，包括遮挡和出画。需要纠正时，找到目标重新清晰可见的帧，点击 **回到原片补标此帧**，点选相应目标并重新运行。
-5. 持球片段可直接下载，也可以进入第二页，按播放顺序加入集锦并导出。
-
-| 每帧状态 | 含义 |
+| 方式 | 启动命令 |
 | --- | --- |
-| 手动标记 | 该帧使用手工提示生成的分割 |
-| 已选中 | SAM2 给出了有效分割，外观核验通过 |
-| 未检出 | 没有有效分割，或当前镜头没有该目标的标注 |
-| 未选中 · 未通过外观核验 | 有候选区域，但与手工样本的匹配不足 |
+| 自动选择 | `uv run python run.py` |
+| 指定单卡 | `uv run python run.py --device cuda:6` |
+| 指定多卡 | `uv run python run.py --device cuda:6,5,4,3` |
 
-DINO 将每帧分割出的前景与同一目标的手工样本比较。小球运动模糊时还会参考颜色、宽高比和轮廓面积。丢失后再次出现需要更高的相似度。未选中的帧不会沿用旧坐标，也不会补画估算的掩码。相同球衣、长期出画和严重遮挡仍可能导致跟错或漏检。简版没有独立的全画面重识别搜索，切镜后应在新镜头补标。
+多卡时，第一张卡维护球员追踪记忆并做 DINOv3 核验，其余卡并行编码不同批次的帧并检测篮球。自动模式优先用空闲显存较多的卡，最多 4 张。少于 128 帧的短片自动用单卡。
 
-球在约三分之一秒内累计约 0.16 秒靠近球员时，程序将其视为疑似持球，前后分别留出 1 秒和 1.8 秒，同一镜头内的重叠区间会合并。这条规则可能包含运球、传接球或他人的球经过目标球员的画面，不判断投篮命中。
+打开 [本地工作台](http://127.0.0.1:16666)，在清晰帧点球员躯干和篮球中心，确认绿色覆盖整个人、黄色覆盖球后，点击 **追踪并剪辑**。两者可以分帧标记。
 
-## 文件
+如果只选中一件衣服或一条腿，保持 **选中目标 +**，在同一帧未选中的躯干上再点一下。
 
-- 标注自动保存在 `outputs/annotations/`，旧标注里的篮筐点会被忽略。
-- 每次运行在 `outputs/<视频名>_<时间>/` 生成 `debug_tracking.mp4`。即使没有持球片段，也能查看全片。回放无声，每个解码帧对应一帧，按平均帧率播放。可变帧率视频以画面底部的原片时间为准。
-- `attack_001.mp4` 等持球片段按原片时间戳裁剪，保留原有音轨，画面不带标记。拼接页只读取 `attack*` 片段。运行结束后临时抽帧和掩码会自动清理。
+处理时，界面和终端会显示进度、当前模型、目标、已处理帧数、选中帧数与原片帧号。反向追踪时原片帧号递减，已处理帧数仍会增加。
 
-## 新机器安装
+## 首次配置
 
-需要 Python 3.11、带 libx264 的 FFmpeg 和 ffprobe。Linux 上安装 Noto Sans CJK 可在导出的回放显示中文，缺少字体时使用英文。
+需要 uv、支持 CUDA 12.8 的 NVIDIA 驱动、FFmpeg 和 ffprobe。uv 按 `.python-version` 和 `uv.lock` 创建 Python 3.12 环境并安装 PyTorch 和本地 SAM 3。
 
 ```bash
-git submodule update --init third_party/sam2
-git clone --depth 1 https://github.com/facebookresearch/dinov2.git third_party/dinov2
-python -m pip install -r requirements.txt
-mkdir -p checkpoints
-curl -fL https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_base_plus.pt -o checkpoints/sam2.1_hiera_base_plus.pt
-curl -fL https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth -o checkpoints/dinov2_vits14_pretrain.pth
+git submodule update --init third_party/sam3 third_party/dinov3
+uv sync --locked
 ```
 
-默认使用 [SAM2.1 Base+](https://github.com/facebookresearch/sam2) 和 [DINOv2 ViT-S/14](https://github.com/facebookresearch/dinov2)。如有 [DINOv3](https://github.com/facebookresearch/dinov3) ViT-S/16 的有效权重，可用以下命令切换。
+权重放在 `checkpoints/`，可从 ModelScope 下载。程序使用本地文件，不会在启动时下载模型。
 
-```bash
-git submodule update --init third_party/dinov3
-python run.py src --dino-repo third_party/dinov3 --dino-checkpoint checkpoints/dinov3_vits16.pth
-```
+- [SAM 3](https://modelscope.cn/models/facebook/sam3) 的 `sam3.pt` 用于点选预览、双向视频追踪和篮球全图检测。每张工作卡缓存自己的模型与文本特征。
+- [DINOv3 ViT-S/16](https://modelscope.cn/models/ciqiangxu/DINOv3) 的 `dinov3_vits16_pretrain_lvd1689m-08c60483.pth` 保存为 `dinov3_vits16.pth` 后自动启用外观核验。缺少此文件时，只运行 SAM 3。
+
+## 追踪与剪辑
+
+1. SAM 3 对每帧做一次整图编码，球员追踪和篮球检测共享特征。球员从每个镜头的首次标记帧双向追踪，补标会重新初始化球员。切镜后需要重新标记球员。
+2. 每帧按文本 `basketball` 搜索全图，手动点球提供外观参考和该帧的分割结果。球员通常每 10 帧、篮球每 5 帧做一次 DINOv3 核验。目标重现、位置或形状突变、低置信度或多个候选时立即核验，同帧合批处理。
+3. 人、球均可见且置信度至少为 0.55 时，球心到球员外接框的距离小于框高的 18% 就算一次接近。30 FPS 下每 10 帧内至少 5 次接近就判为疑似持球。传球经过身边也可能触发。
+
+**复查漏球**　无法确认时留空，下一帧照常检测，丢球不会触发额外搜索或重建追踪。界面列出全部缺球区间，按原片时间计算，连续超过 2 秒会额外提醒并排在前面。选择区间可跳到首帧，找到球重新出现的清晰帧，点 **回到原片补标此帧**，补标后重新运行。
+
+## 输出
+
+每次追踪完成后新建 `outputs/<视频名>_<日期>_<时间>_<微秒>/`，追踪时并行生成完整回放，再按持球区间裁剪。重复运行会保留上次结果。
+
+| 文件 | 保存逻辑 |
+| --- | --- |
+| `debug_tracking.mp4` | 每次都生成，即使没有持球片段。每个解码帧对应一帧，按平均帧率无声播放。绿色标球员，黄色标篮球，底部显示帧号、原片时间、中心坐标和检测状态。 |
+| `attack_001.mp4` 等 | 仅在检测到疑似持球时生成。每段前后分别多留 1 秒和 1.8 秒，同镜头内重叠区间合并。从原片裁剪，保留已有音轨，不带标记。 |
+
+标注按原视频自动保存到 `outputs/annotations/`。第二页只收录 `attack_*` 片段，手动生成的集锦保存在 `outputs/stitched_<时间戳>.mp4`。视频分块解码，掩码保存在内存中，不写临时图片。优先使用 NVENC 编码，不可用时使用 libx264。
+
+## scripts 模块
+
+[run.py](run.py) 启动完整工作台，运行 `uv run python stitch_ui.py` 可单独启动拼接页。
+
+| 文件 | 职责 |
+| --- | --- |
+| [ui.py](scripts/ui.py) | 视频选择、点选标注、逐帧回放与补标跳转 |
+| [annotations.py](scripts/annotations.py) | 校验、保存和恢复每个视频的提示点 |
+| [pipeline.py](scripts/pipeline.py) | 串联解码、追踪、回放导出和裁剪，创建结果目录 |
+| [video.py](scripts/video.py) | 读取视频与时间戳、检测切镜、绘制标记、调用 FFmpeg 裁剪 |
+| [encoder.py](scripts/encoder.py) | 自动选卡、分批共享图像编码、篮球文本检测 |
+| [sam3.py](scripts/sam3.py) | 点选分割、球员双向追踪、提取人球掩码 |
+| [tracking.py](scripts/tracking.py) | 可选的 DINOv3 外观核验，结合颜色和形状判断篮球 |
+| [replay.py](scripts/replay.py) | 逐帧叠加分割轮廓、位置和状态，编码完整回放 |
+| [rules.py](scripts/rules.py) | 根据人球距离和持续时间判断持球，扩展、合并片段 |
+| [stitch_ui.py](scripts/stitch_ui.py) | 片段库、预览、选片和排序 |
+| [stitch.py](scripts/stitch.py) | 查找片段，统一画面和音频格式，按顺序拼接 |
+| [models.py](scripts/models.py) | 定义视频信息、逐帧追踪结果、片段区间和目标颜色 |
+| [theme.py](scripts/theme.py) | 两个页面的主题和公共样式 |
+| [network.py](scripts/network.py) | 让 Gradio 访问本机服务时绕过代理 |
+| [`__init__.py`](scripts/__init__.py) | 导出 `VideoInfo`、`TrackPoint` 和 `Clip` 三个公共类型 |
