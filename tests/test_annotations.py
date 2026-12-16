@@ -16,14 +16,16 @@ def data(tmp_path):
     info = VideoInfo(str(video), 30, 100, 640, 480, 100 / 30)
     annotations = [
         {"target": t, "frame_idx": i * 10, "x": 50, "y": 50, "label": 1}
-        for i, t in enumerate(("player", "hoop", "ball"))
+        for i, t in enumerate(("player", "ball"))
     ]
     return info, annotations
 
 
 def test_different_first_frames_are_valid_and_persistent(tmp_path):
     info, annotations = data(tmp_path)
-    validate_annotations(annotations, info)
+    assert validate_annotations([*annotations, {"target": "hoop"}], info) == annotations
+    with pytest.raises(ValueError, match="篮球"):
+        validate_annotations(annotations[:1], info)
     path = save_annotations(tmp_path, info, annotations)
     assert load_annotations(tmp_path, info) == annotations
     assert json.loads(path.read_text())["schema_version"] == 1

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .models import TARGET_IDS, VideoInfo
+from .models import TARGET_IDS, TARGET_NAMES, VideoInfo
 
 
 def validate_annotations(
@@ -20,6 +20,9 @@ def validate_annotations(
         raise ValueError("标注必须是列表。")
     result = []
     for raw in annotations:
+        # Older saved annotations also contain a rim. It is no longer a target.
+        if isinstance(raw, dict) and raw.get("target") == "hoop":
+            continue
         if not isinstance(raw, dict) or raw.get("target") not in TARGET_IDS:
             raise ValueError("标注中存在未知目标。")
         point = dict(raw)
@@ -60,9 +63,8 @@ def validate_annotations(
                 raise ValueError("框选区域只能作为前景提示。")
         result.append(point)
     if require_all:
-        names = {"player": "人物", "hoop": "篮圈", "ball": "篮球"}
         missing = [
-            names[t]
+            TARGET_NAMES[t]
             for t in TARGET_IDS
             if not any(p["target"] == t and p["label"] == 1 for p in result)
         ]

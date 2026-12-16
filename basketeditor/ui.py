@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 from .annotations import load_annotations, save_annotations
-from .models import REPO_DIR, ReIDOptions, TrackingOptions
+from .models import REPO_DIR, TARGET_NAMES
 from .pipeline import run_pipeline
+from .replay import describe
 from .sam2 import Sam2Preview
 from .stitch_ui import create_clip_workspace
 from .theme import blocks, header, page_heading
+from .tracking import DINO_CHECKPOINT, DINO_REPO
 from .video import (
     draw_annotations_and_masks,
     read_frame,
@@ -30,7 +31,8 @@ def create_interface(
     cv2: Any,
     gr: Any,
     output_root: Path | None = None,
-    reid_options: ReIDOptions | None = None,
+    dino_repo: Path = DINO_REPO,
+    dino_checkpoint: Path = DINO_CHECKPOINT,
 ) -> Any:
     if not video_paths:
         raise ValueError("At least one video is required.")
@@ -38,7 +40,6 @@ def create_interface(
     indexes = {p: i for i, p in enumerate(paths)}
     info_cache = {}
     output_root = output_root or REPO_DIR / "outputs"
-    reid_options = reid_options or ReIDOptions()
     preview = Sam2Preview(checkpoint, model_config, device, sam2_repo, np)
     # All callbacks that touch the shared predictor use the same concurrency group.
     serial = {"concurrency_id": "basketedit-model", "concurrency_limit": 1}
@@ -72,23 +73,21 @@ def create_interface(
         return f"{info.duration:.1f} 秒　·　{info.width} × {info.height}　·　{info.fps:.2f} FPS"
 
     def ready(annotations):
-        return {p["target"] for p in annotations if p["label"] == 1} >= {
-            "player",
-            "ball",
-            "hoop",
-        }
+        return {
+            p["target"] for p in annotations if p["label"] == 1
+        } >= TARGET_NAMES.keys()
 
     def start_state(annotations):
         complete = ready(annotations)
         return gr.update(
             interactive=complete,
-            value="开始裁剪" if complete else "先标记三个目标",
+            value="追踪并剪辑" if complete else "先标记球员和篮球",
         )
 
     def annotation_progress(annotations):
         rows = []
         completed = 0
-        for target, name in (("player", "人物"), ("ball", "篮球"), ("hoop", "篮圈")):
+        for target, name in TARGET_NAMES.items():
             frames = {
                 p["frame_idx"]
                 for p in annotations
@@ -102,7 +101,7 @@ def create_interface(
                 f"<strong>{status}</strong></div>"
             )
         return (
-            f'<div class="be-readiness"><span>标记进度</span><b>{completed} / 3</b></div>'
+            f'<div class="be-readiness"><span>标记进度</span><b>{completed} / {len(TARGET_NAMES)}</b></div>'
             + "".join(rows)
         )
 
@@ -111,8 +110,7 @@ def create_interface(
             return "点一下不需要的区域，排除误选部分。"
         return {
             "player": "点一下球员身体，选中你想追踪的人。",
-            "ball": "点在篮球上；画面模糊时，可以换一帧。",
-            "hoop": "点在篮圈上；还没出现时，拖到后面的画面。",
+            "ball": "点在篮球上。画面模糊时，可以换一帧。",
         }[target]
 
     def render(path, index, state, show_preview=True):
@@ -123,10 +121,10 @@ def create_interface(
         masks = {}
         if show_preview:
             try:
-                masks = preview.predict(frame, index, annotations, source_key=path)
+                masks = preview.predict(frame, index, annotations)
             except Exception as exc:
                 # A failed model preview must never discard the user's click.
-                preview.reset_frame()
+                preview.release()
                 gr.Warning(f"分割预览暂不可用，标注仍已保留：{exc}")
         annotated = sorted({p["frame_idx"] for p in annotations})
         choices = [(f"第 {i} 帧 · {i / info.fps:.2f}s", i) for i in annotated]
@@ -159,7 +157,6 @@ def create_interface(
     def switch_video(path, state, enabled):
         annotations = get_annotations(state, path)
         state = {**(state or {}), path: annotations}
-        preview.reset_frame()
         current = get_info(path)
         return (
             metadata(path),
@@ -167,12 +164,7 @@ def create_interface(
             state,
             *change_frame(path, 0, state, enabled),
             "",
-            [],
-            None,
-            gr.update(choices=[], value=None),
-            [],
-            "",
-            gr.update(visible=False),
+            *empty_results(),
         )
 
     def click_image(target, operation, state, path, index, enabled, evt):
@@ -180,6 +172,11 @@ def create_interface(
             raise gr.Error("请选择前景点或排除点。")
         x, y = (float(v) for v in evt.index)
         annotations = get_annotations(state, path)
+        if operation == "negative" and not any(
+            p["frame_idx"] == index and p["target"] == target and p["label"] == 1
+            for p in annotations
+        ):
+            raise gr.Error("请先在同一帧选中目标，再排除误选区域。")
         point = {
             "target": target,
             "frame_idx": int(index),
@@ -206,22 +203,51 @@ def create_interface(
         view = render(path, index, state, enabled)
         return view[0], state, view[3], "当前帧的标注已更新。", view[5], view[6]
 
-    def analyze(path, state, hoop_mode, progress=gr.Progress()):
-        yield (
-            "正在裁剪，完成后会在下方显示片段。",
+    def empty_results():
+        return (
+            gr.update(visible=False),
+            None,
+            None,
+            None,
+            0,
+            "",
+            0,
+            gr.update(visible=False),
             [],
             None,
             gr.update(choices=[], value=None),
-            [],
             "",
-            gr.update(visible=False),
-            gr.update(value="正在裁剪…", interactive=False),
         )
+
+    def inspect_frame(replay, index, offset=0):
+        if replay is None:
+            return (gr.skip(),) * 4
+        video, tracks = replay
+        i = min(max(round(index) + offset, 0), video.frame_count - 1)
+        stats = "　·　".join(describe(t, tracks[t][i]) for t in TARGET_NAMES)
+        return (
+            read_frame(video, i, cv2),
+            i,
+            f"**第 {i} 帧**　·　{stats}",
+            gr.update(maximum=max(1, video.frame_count - 1), value=i),
+        )
+
+    def next_miss(replay, index):
+        ball = replay[1]["ball"]
+        for i in range(index + 1, len(ball)):
+            if ball[i - 1].visible and not ball[i].visible:
+                return inspect_frame(replay, i)
+        gr.Info("之后没有新的篮球未选中区间。")
+        return (gr.skip(),) * 4
+
+    def analyze(path, state, progress=gr.Progress()):
+        annotations = get_annotations(state, path)
+        yield ("正在追踪球员和篮球…", *empty_results(), gr.update(interactive=False))
         try:
             preview.release()
-            status, files = run_pipeline(
+            output, tracks, clips = run_pipeline(
                 get_info(path),
-                get_annotations(state, path),
+                annotations,
                 checkpoint,
                 model_config,
                 device,
@@ -229,54 +255,39 @@ def create_interface(
                 np,
                 cv2,
                 progress,
-                output_root=output_root,
-                options=TrackingOptions(hoop_mode=hoop_mode),
-                reid_options=reid_options,
+                output_root,
+                dino_repo,
+                dino_checkpoint,
             )
-            event_path = next(Path(p) for p in files if Path(p).name == "events.json")
-            events = json.loads(event_path.read_text())["events"]
-            rows = [
-                [
-                    i,
-                    f"{event['release_sec']:.2f}s",
-                    "疑似命中" if event["outcome"] == "likely_made" else "到筐进攻",
-                    f"{event['clip_start_sec']:.2f}–{event['clip_end_sec']:.2f}s",
-                ]
-                for i, event in enumerate(events, 1)
-            ]
-            videos = [
-                (
-                    "追踪回放"
-                    if Path(p).name.startswith("debug")
-                    else f"进攻 {Path(p).stem.split('_')[-1]}",
-                    p,
-                )
-                for p in files
-                if p.endswith(".mp4")
-            ]
+            video = read_video_info(output, cv2)
+            replay = (video, tracks)
+            counts = "，".join(
+                f"{name}选中 {sum(p.visible for p in tracks[target])} 帧"
+                for target, name in TARGET_NAMES.items()
+            )
+            summary = f"共 {video.frame_count} 帧，{counts}。"
+            summary += (
+                f"已裁剪 {len(clips)} 段持球片段。"
+                if clips
+                else "未找到持球片段，仍可查看全片回放。"
+            )
+            videos = [(f"片段 {i}", clip) for i, clip in enumerate(clips, 1)]
+            first = clips[0] if clips else None
             yield (
-                f"**裁剪完成** · 已生成 {len(events)} 个片段。"
-                if events
-                else "**分析完成** · 暂未找到进攻片段，可查看追踪回放并补充标记。",
-                files,
-                videos[0][1] if videos else None,
-                gr.update(choices=videos, value=videos[0][1] if videos else None),
-                rows,
-                status,
+                summary,
                 gr.update(visible=True),
-                start_state(get_annotations(state, path)),
+                str(output),
+                replay,
+                *inspect_frame(replay, 0),
+                gr.update(visible=bool(clips)),
+                clips,
+                first,
+                gr.update(choices=videos, value=first),
+                f"保存在 `{output.parent}`",
+                start_state(annotations),
             )
         except Exception as exc:
-            yield (
-                f"**裁剪未完成**　{exc}\n\n标记已保存，可以调整后重试。",
-                [],
-                None,
-                gr.update(choices=[], value=None),
-                [],
-                "",
-                gr.update(visible=False),
-                start_state(get_annotations(state, path)),
-            )
+            yield (f"处理未完成。{exc}", *empty_results(), start_state(annotations))
 
     with blocks(gr, "BasketEdit · 篮球视频工作台") as demo:
         gr.HTML(header())
@@ -299,7 +310,10 @@ def create_interface(
 
         with gr.Column(elem_id="be-editor") as editor:
             gr.HTML(
-                page_heading("裁剪视频", "选一段录像，标记三个目标，留下精彩进攻。")
+                page_heading(
+                    "追踪与裁剪",
+                    "选中球员和篮球，查看逐帧分割回放并剪出持球片段。",
+                )
             )
             with gr.Row(equal_height=False, elem_classes=["be-workspace-row"]):
                 with gr.Column(scale=7, min_width=340, elem_classes=["be-panel"]):
@@ -360,7 +374,7 @@ def create_interface(
                             )
                             jump_button = gr.Button("跳转 ↗", scale=1, min_width=65)
                     gr.HTML(
-                        '<p class="be-note">三个目标可以在不同帧标记，篮圈晚些出现也没关系。</p>'
+                        '<p class="be-note">球员和篮球可以分开标记。出画后跟错目标时，在重现的清晰帧补标，再运行追踪。</p>'
                     )
 
                 with gr.Column(
@@ -370,10 +384,10 @@ def create_interface(
                     elem_id="be-controls",
                 ):
                     gr.HTML(
-                        '<div class="be-section">标记三个目标<small>选择一个目标，再点击左侧画面。</small></div>'
+                        '<div class="be-section">选择目标<small>点击左侧画面，标记当前目标。</small></div>'
                     )
                     target_selector = gr.Radio(
-                        [("人物", "player"), ("篮球", "ball"), ("篮圈", "hoop")],
+                        [(name, key) for key, name in TARGET_NAMES.items()],
                         value="player",
                         label="追踪目标",
                         show_label=False,
@@ -400,35 +414,11 @@ def create_interface(
                     annotation_status = gr.Markdown(
                         "标记自动保存，可随时切换工作区。", elem_classes=["be-subtle"]
                     )
-                    with gr.Accordion(
-                        "更多设置",
-                        open=False,
-                        elem_classes=["be-accordion"],
-                        elem_id="be-settings",
-                    ):
-                        hoop_mode = gr.Dropdown(
-                            [
-                                ("自动稳定", "auto"),
-                                ("移动机位", "moving"),
-                                ("固定机位", "fixed"),
-                            ],
-                            value="auto",
-                            label="篮圈稳定方式",
-                            interactive=True,
-                        )
-                        gr.HTML(
-                            '<p class="be-note">只有镜头与篮圈都不移动时，才选择固定机位。</p>'
-                        )
-                        preview_enabled = gr.Checkbox(
-                            value=True, label="显示即时分割预览"
-                        )
-                        gr.HTML(
-                            '<p class="be-note">已开启身份记忆与自动找回。</p>'
-                            if reid_options.enabled
-                            else '<p class="be-note">当前为 SAM2 对照模式，自动身份找回已关闭。</p>'
-                        )
+                    preview_enabled = gr.Checkbox(value=True, label="显示即时分割预览")
                     start_button = gr.Button(
-                        "开始裁剪" if ready(initial_annotations) else "先标记三个目标",
+                        "追踪并剪辑"
+                        if ready(initial_annotations)
+                        else "先标记球员和篮球",
                         variant="primary",
                         interactive=ready(initial_annotations),
                         elem_id="be-start",
@@ -440,35 +430,49 @@ def create_interface(
             with gr.Column(
                 visible=False, elem_classes=["be-panel"], elem_id="be-results"
             ) as results_panel:
-                with gr.Row():
-                    gr.HTML(
-                        '<div class="be-section">裁剪结果<small>先看回放，再把喜欢的片段加入集锦。</small></div>'
-                    )
-                    result_to_stitch = gr.Button(
-                        "下一步：拼接 →", scale=0, min_width=145
-                    )
-                result_selector = gr.Dropdown(
-                    choices=[], label="选择片段或追踪回放", interactive=True
+                gr.HTML(
+                    '<div class="be-section">全片追踪回放<small>绿色为球员，黄色为篮球。坐标取分割框中心，原点在原片左上角。暂停回放可定位到对应帧。</small></div>'
                 )
-                result_video = gr.Video(label="片段预览", interactive=False, height=360)
-                with gr.Accordion(
-                    "下载文件与详细记录", open=False, elem_classes=["be-accordion"]
-                ):
-                    result_files = gr.File(
-                        label="下载片段与报告", file_count="multiple"
-                    )
-                    event_table = gr.Dataframe(
-                        headers=["#", "出手", "结果", "片段区间"],
-                        datatype=["number", "str", "str", "str"],
-                        value=[],
+                replay_state = gr.State(None)
+                inspected_index = gr.State(0)
+                with gr.Row():
+                    replay_video = gr.Video(
+                        label="SAM2 + DINO",
                         interactive=False,
-                        label="进攻记录",
-                        wrap=True,
+                        height=480,
+                        elem_id="be-replay",
+                        show_download_button=True,
                     )
-                    result_details = gr.Markdown("")
-                    gr.HTML(
-                        '<p class="be-note">疑似命中需要结合回放确认；漏追时可以补充清晰画面的标记。</p>'
+                    with gr.Column(min_width=300):
+                        replay_image = gr.Image(
+                            label="逐帧查看",
+                            interactive=False,
+                            height=370,
+                            format="png",
+                            show_download_button=False,
+                        )
+                        replay_caption = gr.Markdown("", elem_id="be-replay-caption")
+                        replay_slider = gr.Slider(
+                            0, 1, value=0, step=1, label="回放帧号", interactive=True
+                        )
+                        with gr.Row(elem_classes=["be-frame-controls"]):
+                            back = gr.Button("上一帧", min_width=62)
+                            forward = gr.Button("下一帧", min_width=62)
+                            missing = gr.Button("下一段漏球", min_width=94)
+                        correct = gr.Button("回到原片补标此帧", variant="primary")
+                with gr.Column(visible=False) as clip_panel:
+                    with gr.Row():
+                        result_selector = gr.Dropdown(
+                            choices=[], label="持球片段", interactive=True
+                        )
+                        result_to_stitch = gr.Button(
+                            "下一步拼接 →", scale=0, min_width=145
+                        )
+                    result_video = gr.Video(
+                        label="片段预览", interactive=False, height=360
                     )
+                    result_files = gr.File(label="下载持球片段", file_count="multiple")
+                result_details = gr.Markdown("")
 
         with gr.Column(visible=False, elem_id="be-stitcher") as stitcher:
             gr.HTML(
@@ -516,18 +520,25 @@ def create_interface(
             start_button,
             annotation_status,
         ]
+        inspect_outputs = [replay_image, inspected_index, replay_caption, replay_slider]
+        result_outputs = [
+            run_status,
+            results_panel,
+            replay_video,
+            replay_state,
+            *inspect_outputs,
+            clip_panel,
+            result_files,
+            result_video,
+            result_selector,
+            result_details,
+        ]
         switch_outputs = [
             video_meta,
             frame_slider,
             annotation_state,
             *frame_outputs,
-            run_status,
-            result_files,
-            result_video,
-            result_selector,
-            event_table,
-            result_details,
-            results_panel,
+            *result_outputs,
         ]
         video_selector.input(
             switch_video,
@@ -633,18 +644,51 @@ def create_interface(
         )
         analysis_event = start_button.click(
             analyze,
-            [video_selector, annotation_state, hoop_mode],
-            [
-                run_status,
-                result_files,
-                result_video,
-                result_selector,
-                event_table,
-                result_details,
-                results_panel,
-                start_button,
-            ],
+            [video_selector, annotation_state],
+            [*result_outputs, start_button],
             **serial,
+        )
+        replay_slider.input(
+            inspect_frame,
+            [replay_state, replay_slider],
+            inspect_outputs,
+            trigger_mode="always_last",
+            show_progress="hidden",
+            **serial,
+        )
+        for button, callback in (
+            (back, lambda replay, index: inspect_frame(replay, index, -1)),
+            (forward, lambda replay, index: inspect_frame(replay, index, 1)),
+            (missing, next_miss),
+        ):
+            button.click(
+                callback,
+                [replay_state, inspected_index],
+                inspect_outputs,
+                show_progress="hidden",
+                **serial,
+            )
+        replay_video.pause(
+            lambda replay, seconds: (
+                inspect_frame(replay, int(seconds * replay[0].fps))
+                if replay
+                else (gr.skip(),) * 4
+            ),
+            [replay_state, gr.Number(0, visible=False)],
+            inspect_outputs,
+            js="(state, _) => [state, document.querySelector('#be-replay video')?.currentTime || 0]",
+            show_progress="hidden",
+            **serial,
+        )
+        correct.click(
+            lambda path, i, state, enabled: (i, *change_frame(path, i, state, enabled)),
+            [displayed_video, inspected_index, annotation_state, preview_enabled],
+            [frame_slider, *frame_outputs],
+            **serial,
+        ).then(
+            fn=None,
+            js="() => { document.getElementById('be-frame').scrollIntoView({block:'center'}); }",
+            queue=False,
         )
         library.refresh_on(analysis_event.then)
         library.refresh_on(demo.load)

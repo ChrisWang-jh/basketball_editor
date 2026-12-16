@@ -1,5 +1,5 @@
-"""篮球进攻片段提取器。"""
+"""篮球持球片段提取器。"""
 
-from .models import AttackEvent, FrameState, TrackPoint, VideoInfo
+from .models import Clip, TrackPoint, VideoInfo
 
-__all__ = ["AttackEvent", "FrameState", "TrackPoint", "VideoInfo"]
+__all__ = ["Clip", "TrackPoint", "VideoInfo"]

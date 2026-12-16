@@ -4,14 +4,34 @@ from __future__ import annotations
 
 import gc
 import importlib
+import os
 import sys
 import tempfile
 from collections import OrderedDict
 from contextlib import nullcontext, suppress
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from .models import TARGET_IDS, TrackPoint, VideoInfo
+from .models import ID_TO_TARGET, TARGET_IDS, TARGET_NAMES, TrackPoint, VideoInfo
+from .tracking import DINO_CHECKPOINT, DINO_REPO, DinoMatcher
+
+
+def configure_cpu_threads(threads: int | None = None) -> None:
+    """Bound per-process CPU work; call before NumPy/Torch imports when possible."""
+    explicit = threads is not None
+    threads = (
+        int(os.environ.get("OMP_NUM_THREADS", "4")) if threads is None else threads
+    )
+    if threads < 1:
+        raise ValueError("CPU threads must be positive")
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        if explicit or name not in os.environ:
+            os.environ[name] = str(threads)
+    if "torch" in sys.modules:
+        sys.modules["torch"].set_num_threads(threads)
+    if "cv2" in sys.modules:
+        sys.modules["cv2"].setNumThreads(threads)
 
 
 def select_device(torch: Any, requested_device: str) -> str:
@@ -38,11 +58,19 @@ def _configure_sam2_repo(sam2_repo: Path | None) -> None:
 def _load_torch(sam2_repo: Path | None) -> Any:
     _configure_sam2_repo(sam2_repo)
     try:
-        return importlib.import_module("torch")
+        configure_cpu_threads()
+        torch = importlib.import_module("torch")
+        configure_cpu_threads()
+        return torch
     except (ImportError, OSError) as exc:
         raise RuntimeError(
             "Could not import torch. See the setup instructions."
         ) from exc
+
+
+def _device_scope(torch, device):
+    # SAM2 also creates positional encodings on the current CUDA device.
+    return torch.cuda.device(device) if device.startswith("cuda") else nullcontext()
 
 
 def _autocast(torch: Any, device: str) -> Any:
@@ -186,7 +214,7 @@ def init_lazy_state(
             (frames_dir / "00000000.jpg").resolve()
         )
         state = predictor.init_state(
-            video_path=temp, offload_video_to_cpu=True, offload_state_to_cpu=True
+            video_path=temp, offload_video_to_cpu=True, offload_state_to_cpu=False
         )
     state["images"] = LazyVideoFrames(
         frames_dir, info.frame_count, predictor.image_size, torch, np
@@ -195,100 +223,152 @@ def init_lazy_state(
     return state
 
 
+def _prune_state(state, frame_idx, keep=32):
+    """Bound GPU temporal memory in either direction; preserve manual anchors."""
+    for output in state.get("output_dict_per_obj", {}).values():
+        bank = output.get("non_cond_frame_outputs", {})
+        for i in list(bank):
+            if abs(i - frame_idx) > keep:
+                bank.pop(i)
+    for bank in state.get("frames_tracked_per_obj", {}).values():
+        for i in list(bank):
+            if abs(i - frame_idx) > keep:
+                bank.pop(i)
+
+
+def _prompt_mask(predictor, rgb, points, np):
+    """Use the same prompt and crop for a preview and a video anchor."""
+    height, width = rgb.shape[:2]
+    clicks = [p for p in points if "box" not in p]
+    coords = np.asarray([[p["x"], p["y"]] for p in clicks], np.float32).reshape(-1, 2)
+    labels = np.asarray([p["label"] for p in clicks], np.int32)
+    boxes = [p["box"] for p in points if "box" in p]
+    left, top, right, bottom = 0, 0, width, height
+    if points[0]["target"] == "ball" and not boxes:
+        # Give a tiny ball more encoder pixels. Include all correction clicks.
+        left, top = np.maximum(0, coords.min(axis=0).astype(int) - 64)
+        right, bottom = np.minimum((width, height), coords.max(axis=0).astype(int) + 65)
+        coords -= (left, top)
+    predictor.set_image(rgb[top:bottom, left:right])
+    masks, scores, _ = predictor.predict(
+        point_coords=coords if clicks else None,
+        point_labels=labels if clicks else None,
+        box=np.asarray(boxes[-1], np.float32) if boxes else None,
+        multimask_output=len(clicks) == 1 and not boxes,
+    )
+    mask = np.zeros((height, width), dtype=bool)
+    mask[top:bottom, left:right] = masks[int(np.argmax(scores))]
+    return mask
+
+
 def _track_prompted(
-    predictor, state, info, groups, masks_dir, np, cv2, scene_cuts, progress
+    predictor,
+    image_predictor,
+    state,
+    frames_dir,
+    info,
+    annotations,
+    masks_dir,
+    np,
+    cv2,
+    scene_cuts,
+    progress,
+    matcher,
 ):
-    """Small SAM2-only baseline, with separate memory for each object/direction."""
-    tracks = {
-        target: [TrackPoint(i) for i in range(info.frame_count)]
-        for target in TARGET_IDS
-    }
-    boundaries = sorted({0, info.frame_count, *(scene_cuts or [])})
-    for target, object_id in TARGET_IDS.items():
-        ranks = {}
-        if masks_dir is not None:
-            (masks_dir / target).mkdir(parents=True, exist_ok=True)
-        for begin, end in zip(boundaries, boundaries[1:]):
-            prompts = {
-                i: points
-                for (name, i), points in groups.items()
-                if name == target and begin <= i < end
-            }
-            anchors = sorted(
-                i for i, pts in prompts.items() if any(p["label"] == 1 for p in pts)
+    def read_rgb(i):
+        bgr = cv2.imread(str(frames_dir / f"{i:08d}.jpg"))
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    groups = {}
+    for p in annotations:
+        groups.setdefault((p["target"], p["frame_idx"]), []).append(p)
+    tracks = {t: [TrackPoint(i) for i in range(info.frame_count)] for t in TARGET_IDS}
+    for target in tracks:
+        (masks_dir / target).mkdir(parents=True, exist_ok=True)
+
+    # Each new user click resets that object's temporal memory. Only the first
+    # click in a shot runs backwards, up to the start of that shot.
+    anchors = {}
+    for (target, i), points in groups.items():
+        if not any(p["label"] for p in points):
+            continue
+        rgb = read_rgb(i)
+        mask = (
+            select_component(
+                _prompt_mask(image_predictor, rgb, points, np), np, cv2, points
             )
-            if not anchors:
+            > 0
+        )
+        point = mask_to_track_point(i, mask, np)
+        if not point.visible:
+            raise ValueError(f"第 {i} 帧未分割出{TARGET_NAMES[target]}，请调整标注。")
+        point.anchored = True
+        tracks[target][i] = point
+        anchors[target, i] = mask
+        matcher.remember(target, rgb, mask, point.bbox)
+
+    runs = {}
+    for begin, end in pairwise([0, *scene_cuts, info.frame_count]):
+        for target in tracks:
+            indices = sorted(i for t, i in anchors if t == target and begin <= i < end)
+            for start, stop in pairwise([*indices, end]):
+                runs.setdefault((start, stop - 1), []).append(target)
+            if indices and indices[0] > begin:
+                runs.setdefault((indices[0], begin), []).append(target)
+
+    done = 0
+    for (start, stop), targets in runs.items():
+        predictor.reset_state(state)
+        for target in targets:
+            predictor.add_new_mask(
+                state, start, TARGET_IDS[target], anchors[target, start]
+            )
+        reverse = start > stop
+        for i, ids, masks in predictor.propagate_in_video(
+            state,
+            start_frame_idx=start,
+            max_frame_num_to_track=abs(stop - start),
+            reverse=reverse,
+        ):
+            if reverse and i == start:
                 continue
-            for reverse in (False, True):
-                predictor.reset_state(state)
-                previous = None
-
-                def consume(output):
-                    nonlocal previous
-                    index, ids, masks = output
-                    index = int(index)
-                    for j, oid in enumerate(ids):
-                        if int(oid) != object_id:
-                            continue
-                        mask = select_component(
-                            masks[j], np, cv2, prompts.get(index, []), previous
+            rgb = None
+            for object_id, raw in zip(ids, masks):
+                target = ID_TO_TARGET[int(object_id)]
+                if i == start:
+                    mask = anchors[target, i]
+                    point = tracks[target][i]
+                else:
+                    previous = tracks[target][i + 1 if reverse else i - 1]
+                    logits = select_component(raw, np, cv2, [], previous)
+                    point = mask_to_track_point(i, logits, np)
+                    mask = logits > 0
+                    if point.visible:
+                        if rgb is None:
+                            rgb = read_rgb(i)
+                        score, accepted = matcher.match(
+                            target,
+                            rgb,
+                            mask,
+                            point.bbox,
+                            after_gap=not previous.visible,
                         )
-                        point = mask_to_track_point(index, mask, np)
-                        point.anchored = index in anchors
-                        point.source = "anchor" if point.anchored else "sam2"
-                        rank = (
-                            point.anchored,
-                            point.visible,
-                            -min(abs(index - a) for a in anchors),
-                            point.confidence,
-                        )
-                        if index not in ranks or rank > ranks[index]:
-                            ranks[index] = rank
-                            tracks[target][index] = point
-                            if masks_dir is not None and point.visible:
-                                path = masks_dir / target / f"{index:08d}.png"
-                                if not cv2.imwrite(
-                                    str(path), (mask > 0).astype(np.uint8) * 255
-                                ):
-                                    raise RuntimeError(
-                                        f"Could not write tracking mask: {path}"
-                                    )
-                        if point.visible:
-                            previous = point
-
-                for index, points in sorted(prompts.items()):
-                    coords = np.asarray(
-                        [[p["x"], p["y"]] for p in points if "box" not in p], np.float32
-                    ).reshape(-1, 2)
-                    labels = np.asarray(
-                        [p["label"] for p in points if "box" not in p], np.int32
-                    )
-                    kwargs = dict(
-                        inference_state=state,
-                        frame_idx=index,
-                        obj_id=object_id,
-                        points=coords if len(coords) else None,
-                        labels=labels if len(labels) else None,
-                    )
-                    boxes = [p["box"] for p in points if "box" in p]
-                    if boxes:
-                        kwargs["box"] = np.asarray(boxes[-1], np.float32)
-                    consume(predictor.add_new_points_or_box(**kwargs))
-                previous = None
-                start = anchors[-1] if reverse else anchors[0]
-                length = start - begin if reverse else end - start - 1
-                for output in predictor.propagate_in_video(
-                    state,
-                    start_frame_idx=start,
-                    max_frame_num_to_track=length,
-                    reverse=reverse,
-                ):
-                    consume(output)
-                    if progress:
-                        progress(
-                            0.2 + 0.53 * int(output[0]) / max(1, info.frame_count),
-                            desc=f"SAM2 {target}",
-                        )
+                        if not accepted:
+                            point = TrackPoint(i)
+                        point.identity_score = score
+                    tracks[target][i] = point
+                done += 1
+                if point.visible:
+                    path = masks_dir / target / f"{i:08d}.png"
+                    if not cv2.imwrite(str(path), mask.astype(np.uint8) * 255):
+                        raise RuntimeError(f"写入分割结果失败 {path}")
+            _prune_state(state, i)
+            if progress:
+                names = "、".join(TARGET_NAMES[t] for t in targets)
+                progress(
+                    0.15 + 0.65 * done / (info.frame_count * len(tracks)),
+                    desc=f"SAM2 + DINO 追踪{names} · 第 {i} 帧 / 共 {info.frame_count} 帧",
+                )
     return tracks
 
 
@@ -301,87 +381,39 @@ def run_sam2_tracking(
     device_setting: str,
     sam2_repo: Path | None,
     np: Any,
-    masks_dir: Path | None = None,
-    cv2: Any = None,
-    scene_cuts: list[int] | None = None,
+    masks_dir: Path,
+    cv2: Any,
+    scene_cuts: list[int],
     progress: Any = None,
-    reid_options: Any = None,
-    diagnostics: dict | None = None,
-    identity_file: Path | None = None,
+    dino_repo: Path = DINO_REPO,
+    dino_checkpoint: Path = DINO_CHECKPOINT,
 ) -> dict[str, list[TrackPoint]]:
-    """Track with permanent manual identity templates and verified reacquisition.
-
-    All annotated views initialize a fixed identity gallery, then a single scan
-    searches even before the first annotation and after camera cuts. SAM2-only
-    propagation remains an explicit baseline, never a silent model fallback.
-    """
-    from .annotations import validate_annotations
-    from .models import ReIDOptions
-
-    annotations = validate_annotations(annotations, info, require_all=False)
-    options = reid_options or ReIDOptions()
-    if not checkpoint.is_file():
-        raise FileNotFoundError(f"SAM2 checkpoint not found: {checkpoint}")
-    if options.enabled:
-        if not Path(options.repo).is_dir() or not Path(options.checkpoint).is_file():
-            raise FileNotFoundError(
-                "本地 DINOv3 源码或权重不存在，请检查 --dino-repo / --dino-checkpoint。"
-            )
-        if cv2 is None:
-            cv2 = importlib.import_module("cv2")
-    if masks_dir is not None and cv2 is None:
-        raise ValueError("cv2 is required when masks_dir is provided")
+    """Track only the requested targets with a single shared SAM2 model."""
     torch = _load_torch(sam2_repo)
     builder = importlib.import_module("sam2.build_sam").build_sam2_video_predictor
+    image_class = importlib.import_module(
+        "sam2.sam2_image_predictor"
+    ).SAM2ImagePredictor
     device = select_device(torch, device_setting)
-    predictor = image_predictor = inference_state = None
-    groups = {}
-    for point in annotations:
-        groups.setdefault((point["target"], point["frame_idx"]), []).append(point)
-    try:
+    with _device_scope(torch, device):
+        matcher = DinoMatcher(dino_repo, dino_checkpoint, device)
         predictor = builder(model_config, str(checkpoint.resolve()), device=device)
-        with torch.inference_mode(), _autocast(torch, device):
-            inference_state = init_lazy_state(predictor, frames_dir, info, torch, np)
-            if options.enabled:
-                from .tracker import track_identities
-
-                image_class = importlib.import_module(
-                    "sam2.sam2_image_predictor"
-                ).SAM2ImagePredictor
-                image_predictor = image_class(predictor)
-                return track_identities(
-                    predictor,
-                    image_predictor,
-                    inference_state,
-                    frames_dir,
-                    info,
-                    groups,
-                    options,
-                    masks_dir,
-                    scene_cuts,
-                    progress,
-                    diagnostics if diagnostics is not None else {},
-                    identity_file,
-                )
-            return _track_prompted(
-                predictor,
-                inference_state,
-                info,
-                groups,
-                masks_dir,
-                np,
-                cv2,
-                scene_cuts,
-                progress,
-            )
-    finally:
-        if predictor is not None and inference_state is not None:
-            with suppress(Exception):
-                predictor.reset_state(inference_state)
-        del image_predictor, inference_state, predictor
-        gc.collect()
-        if device.startswith("cuda"):
-            torch.cuda.empty_cache()
+    with _device_scope(torch, device), torch.inference_mode(), _autocast(torch, device):
+        state = init_lazy_state(predictor, frames_dir, info, torch, np)
+        return _track_prompted(
+            predictor,
+            image_class(predictor),
+            state,
+            frames_dir,
+            info,
+            annotations,
+            masks_dir,
+            np,
+            cv2,
+            scene_cuts,
+            progress,
+            matcher,
+        )
 
 
 class Sam2Preview:
@@ -403,7 +435,6 @@ class Sam2Preview:
         self.predictor: Any = None
         self.torch: Any = None
         self.device: str | None = None
-        self.frame_key: tuple[str, int] | None = None
 
     def _ensure_predictor(self) -> tuple[Any, Any, str]:
         if self.predictor is not None:
@@ -422,24 +453,20 @@ class Sam2Preview:
             ) from exc
         device = select_device(torch, self.device_setting)
         try:
-            model = build_sam2(
-                self.model_config,
-                str(self.checkpoint.resolve()),
-                device=device,
-            )
-            predictor = predictor_class(model)
+            with _device_scope(torch, device):
+                model = build_sam2(
+                    self.model_config,
+                    str(self.checkpoint.resolve()),
+                    device=device,
+                )
+                predictor = predictor_class(model)
         except Exception as exc:
             raise RuntimeError(
                 f"Could not build the SAM2 image predictor. Check model config "
                 f"{self.model_config!r} and checkpoint."
             ) from exc
         self.predictor, self.torch, self.device = predictor, torch, device
-        self.frame_key = None
         return predictor, torch, device
-
-    def reset_frame(self) -> None:
-        """让下一次预览重新向 predictor 注入图像。"""
-        self.frame_key = None
 
     def release(self) -> None:
         """释放预览模型，避免与视频 predictor 同时占用显存。"""
@@ -447,7 +474,7 @@ class Sam2Preview:
         if predictor is not None:
             with suppress(Exception):
                 predictor.reset_predictor()
-        self.predictor = self.torch = self.device = self.frame_key = None
+        self.predictor = self.torch = self.device = None
         gc.collect()
         if torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -457,7 +484,6 @@ class Sam2Preview:
         frame: Any,
         frame_idx: int,
         annotations: list[dict[str, Any]],
-        source_key: str = "",
     ) -> dict[str, Any]:
         """为当前帧有正提示点的目标生成预览掩码。"""
         current = [
@@ -466,38 +492,14 @@ class Sam2Preview:
         if not any(int(point["label"]) == 1 for point in current):
             return {}
         predictor, torch, device = self._ensure_predictor()
-        frame_key = (source_key, int(frame_idx))
-        if self.frame_key != frame_key:
-            with torch.inference_mode(), _autocast(torch, device):
-                predictor.set_image(frame)
-            self.frame_key = frame_key
-
-        masks_by_target: dict[str, Any] = {}
-        for target in TARGET_IDS:
-            points = [point for point in current if point["target"] == target]
-            if not any(int(point["label"]) == 1 for point in points):
-                continue
-            coords = self.np.asarray(
-                [[point["x"], point["y"]] for point in points if "box" not in point],
-                dtype=self.np.float32,
-            )
-            coords = coords.reshape(-1, 2)
-            boxes = [point["box"] for point in points if "box" in point]
-            labels = self.np.asarray(
-                [int(point["label"]) for point in points if "box" not in point],
-                dtype=self.np.int32,
-            )
-            with torch.inference_mode(), _autocast(torch, device):
-                masks, scores, _ = predictor.predict(
-                    point_coords=coords if len(coords) else None,
-                    point_labels=labels if len(labels) else None,
-                    box=self.np.asarray(boxes[-1], dtype=self.np.float32)
-                    if boxes
-                    else None,
-                    multimask_output=len(points) == 1 and not boxes,
-                )
-            masks = self.np.asarray(masks)
-            scores = self.np.asarray(scores).reshape(-1)
-            best_idx = int(self.np.argmax(scores)) if len(scores) > 1 else 0
-            masks_by_target[target] = self.np.squeeze(masks[best_idx]).astype(bool)
-        return masks_by_target
+        masks = {}
+        with (
+            _device_scope(torch, device),
+            torch.inference_mode(),
+            _autocast(torch, device),
+        ):
+            for target in TARGET_IDS:
+                points = [p for p in current if p["target"] == target]
+                if any(p["label"] == 1 for p in points):
+                    masks[target] = _prompt_mask(predictor, frame, points, self.np)
+        return masks

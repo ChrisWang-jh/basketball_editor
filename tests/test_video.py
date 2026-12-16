@@ -4,11 +4,10 @@ import subprocess
 
 import pytest
 
-from basketeditor.models import AttackEvent, FrameState, TrackPoint
+from basketeditor.models import Clip
 from basketeditor.stitch import stitch_clips
 from basketeditor.video import (
     cut_clips,
-    export_debug_video,
     read_frame_timestamps,
     read_video_info,
 )
@@ -60,7 +59,7 @@ def test_exact_clip_frames_audio_and_odd_dimensions(tmp_path):
     make_video(source, audio=True)
     info = read_video_info(source, cv2)
     read_frame_timestamps(info)
-    event = AttackEvent(2, 3, 4, 2, 6)
+    event = Clip(2, 6)
     clips = cut_clips(info, [event], tmp_path)
     data = probe(clips[0])
     video = next(s for s in data["streams"] if s["codec_type"] == "video")
@@ -136,105 +135,33 @@ def test_variable_frame_timestamps_control_clip_duration(tmp_path):
     assert info.frame_time(info.frame_count - 1, end=True) == info.duration
 
 
-@pytest.mark.parametrize("audio", [True, False])
-def test_debug_video_keeps_audio_and_renders_only_current_observations(tmp_path, audio):
-    cv2 = pytest.importorskip("cv2")
-    np = pytest.importorskip("numpy")
-    source = tmp_path / "source.mkv"
-    make_video(source, audio=audio)
-    info = read_video_info(source, cv2)
-    read_frame_timestamps(info)
-    masks_dir = tmp_path / "masks"
-    (masks_dir / "player").mkdir(parents=True)
-    mask = np.zeros((info.height, info.width), dtype=np.uint8)
-    mask[80:110, 40:70] = 255
-    observations = {target: [] for target in ("player", "hoop", "ball")}
-    states = []
-    for index in range(info.frame_count):
-        # Stale files remain on disk deliberately: missing and estimated frames
-        # must not get an instance mask just because a file exists.
-        assert cv2.imwrite(str(masks_dir / "player" / f"{index:08d}.png"), mask)
-        player = TrackPoint(
-            index, (40, 80, 69, 109), (54.5, 94.5), True, 0.95, source="reacquired"
-        )
-        if index % 3 == 1:
-            player = TrackPoint(index, source="lost")
-        elif index % 3 == 2:
-            player.interpolated = True
-            player.source = "interpolated"
-        for target, points in observations.items():
-            points.append(player if target == "player" else TrackPoint(index))
-        states.append(
-            FrameState(
-                index, **{target: values[-1] for target, values in observations.items()}
-            )
-        )
-    output = tmp_path / "debug.mp4"
-    export_debug_video(info, states, output, masks_dir, np, cv2, observations)
-    data = probe(output)
-    streams = {stream["codec_type"]: stream for stream in data["streams"]}
-    assert ("audio" in streams) == audio
-    assert streams["video"]["codec_name"] == "h264"
-    assert int(streams["video"]["nb_frames"]) == info.frame_count
-    assert streams["video"]["width"] == 162 and streams["video"]["height"] == 122
-    before, after = cv2.VideoCapture(str(source)), cv2.VideoCapture(str(output))
+def test_replay_keeps_missing_frames_and_does_not_reuse_ball(tmp_path):
+    import cv2
+    import numpy as np
+
+    from basketeditor.models import TrackPoint, VideoInfo
+    from basketeditor.replay import describe, export_replay
+
+    info = VideoInfo("test.mp4", 25, 3, 480, 200, 3 / 25)
+    tracks = {t: [TrackPoint(i) for i in range(3)] for t in ("player", "ball")}
+    tracks["ball"][0] = TrackPoint(0, (90, 90, 110, 110), (100, 100), True, 1, True)
+    tracks["ball"][2].identity_score = 0.1
+    masks = tmp_path / "masks"
+    (masks / "ball").mkdir(parents=True)
+    mask = np.zeros((200, 480), np.uint8)
+    mask[90:111, 90:111] = 255
+    cv2.imwrite(str(masks / "ball" / "00000000.png"), mask)
+    for i in range(3):
+        cv2.imwrite(str(tmp_path / f"{i:08d}.jpg"), np.zeros_like(mask))
+    path = tmp_path / "replay.mp4"
+    export_replay(info, tracks, tmp_path, masks, path, np, cv2)
+    cap = cv2.VideoCapture(str(path))
     try:
-        for index in range(3):
-            ok, original = before.read()
-            assert ok
-            ok, rendered = after.read()
-            assert ok
-            original_crop = original[90:100, 50:60].astype(float)
-            rendered_crop = rendered[90:100, 50:60].astype(float)
-            if index == 0:
-                expected = original_crop * 0.58 + np.asarray([80, 211, 52]) * 0.42
-                assert np.abs(rendered_crop - expected).mean() < 12
-            else:
-                assert np.abs(rendered_crop - original_crop).mean() < 12
+        assert cap.get(cv2.CAP_PROP_FRAME_COUNT) == 3
+        assert cap.read()[1][100, 100, 2] > 60
+        for _ in range(2):
+            assert cap.read()[1][:160].max() < 10
     finally:
-        before.release()
-        after.release()
-    assert not list(tmp_path.glob("*.encoding.mp4"))
-
-
-def test_debug_replays_variable_rate_holds_without_speeding_up_audio(tmp_path):
-    cv2 = pytest.importorskip("cv2")
-    np = pytest.importorskip("numpy")
-    source = tmp_path / "variable_audio.mkv"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=gray:size=320x240:rate=10:duration=1",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:duration=2",
-            "-vf",
-            "setpts=2*PTS",
-            "-vsync",
-            "vfr",
-            "-c:v",
-            "ffv1",
-            str(source),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    info = read_video_info(source, cv2)
-    info.frame_count = 10
-    read_frame_timestamps(info)
-    states = [
-        FrameState(index, *(TrackPoint(index) for _ in range(3))) for index in range(10)
-    ]
-    output = tmp_path / "debug_variable.mp4"
-    export_debug_video(info, states, output, tmp_path / "missing_masks", np, cv2)
-    streams = {stream["codec_type"]: stream for stream in probe(output)["streams"]}
-    assert abs(float(streams["video"]["duration"]) - info.duration) < 0.11
-    assert abs(float(streams["audio"]["duration"]) - info.duration) < 0.11
-    assert int(streams["video"]["nb_frames"]) == round(info.duration * info.fps)
+        cap.release()
+    assert "未检出" in describe("ball", tracks["ball"][1])
+    assert "未通过" in describe("ball", tracks["ball"][2])
