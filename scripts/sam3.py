@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import sys
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -187,6 +189,7 @@ class Sam3Segmenter:
         self.np, self.cv2 = np, cv2
         self.predictor = None
         self.workers = []
+        self.prompt_cache = OrderedDict()
 
     def _load(self):
         from sam3.model.sam1_task_predictor import SAM3InteractiveImagePredictor
@@ -227,55 +230,70 @@ class Sam3Segmenter:
                 )
         return self.workers
 
+    def _segment_prompts(self, rgb, points):
+        """Share recent preview embeddings and unchanged masks with the video run."""
+        # Key only annotated frames. Identical frame numbers in different videos
+        # and files replaced in place must never reuse a different image.
+        key = rgb.shape, sha256(self.np.ascontiguousarray(rgb)).digest()
+        cache = self.prompt_cache.setdefault(key, {})
+        self.prompt_cache.move_to_end(key)
+        if len(self.prompt_cache) > 8:
+            self.prompt_cache.popitem(last=False)
+        masks = {}
+        for target in TARGET_IDS:
+            prompts = [p for p in points if p["target"] == target]
+            if not any(p["label"] for p in prompts):
+                continue
+            if target not in cache or cache[target][0] != prompts:
+                features = None
+                if target == "player" or any("box" in p for p in prompts):
+                    if "encoded" not in cache:
+                        pixels = self.predictor._transforms(rgb)[None].to(self.device)
+                        cache["encoded"] = next(
+                            self.primary.unpack(self.primary.encode(pixels))
+                        )
+                    features = cache["encoded"][0]
+                mask = _prompt_mask(self.predictor, rgb, prompts, self.np, features)
+                mask = select_component(mask, self.np, self.cv2, prompts) > 0
+                cache[target] = (prompts, mask)
+            masks[target] = cache[target][1]
+        return masks, cache.get("encoded")
+
     def predict(self, frame, frame_idx, annotations):
         """Preview the same foreground, exclusion and box prompts used for tracking."""
         current = [p for p in annotations if p["frame_idx"] == frame_idx]
         if not any(p["label"] == 1 for p in current):
             return {}
-        masks = {}
-        with self._inference() as image:
-            for target in TARGET_IDS:
-                points = [p for p in current if p["target"] == target]
-                if any(p["label"] == 1 for p in points):
-                    mask = _prompt_mask(image, frame, points, self.np)
-                    masks[target] = (
-                        select_component(mask, self.np, self.cv2, points) > 0
-                    )
-        return masks
+        with self._inference():
+            masks, _ = self._segment_prompts(frame, current)
+            return masks
 
     def _anchors(self, info, annotations, dino, progress):
         groups = {}
         for p in annotations:
-            groups.setdefault((p["target"], p["frame_idx"]), []).append(p)
+            groups.setdefault(p["frame_idx"], []).append(p)
         anchors, prepared = {}, {}
-        for (target, i), points in groups.items():
-            if not any(p["label"] for p in points):
+        for i, points in groups.items():
+            targets = {p["target"] for p in points if p["label"]}
+            if not targets:
                 continue
-            progress(
-                0.13, desc=f"SAM 3 分割标记帧 · {TARGET_NAMES[target]} · 原片 #{i}"
-            )
+            names = "、".join(TARGET_NAMES[t] for t in TARGET_IDS if t in targets)
+            progress(0.13, desc=f"SAM 3 分割标记帧 · {names} · 原片 #{i}")
             rgb = read_frame(info, i, self.cv2)
-            cached = None
-            if target == "player" or any("box" in p for p in points):
-                if i not in prepared:
-                    pixels = self.predictor._transforms(rgb)[None].to(self.device)
-                    prepared[i] = next(self.primary.unpack(self.primary.encode(pixels)))
-                cached = prepared[i][0]
-            mask = _prompt_mask(self.predictor, rgb, points, self.np, cached)
-            mask = select_component(mask, self.np, self.cv2, points) > 0
-            point = mask_to_track_point(i, mask, self.np)
-            if not point.visible:
-                raise ValueError(
-                    f"第 {i} 帧未分割出{TARGET_NAMES[target]}，请调整标注。"
-                )
-            point.anchored = True
-            anchors[target, i] = (point, region(mask, point).copy())
+            masks, encoded = self._segment_prompts(rgb, points)
+            if encoded is not None:
+                prepared[i] = encoded
+            for target, mask in masks.items():
+                point = mask_to_track_point(i, mask, self.np)
+                if not point.visible:
+                    raise ValueError(
+                        f"第 {i} 帧未分割出{TARGET_NAMES[target]}，请调整标注。"
+                    )
+                point.anchored = True
+                anchors[target, i] = (point, region(mask, point).copy())
             if dino:
-                progress(
-                    0.13,
-                    desc=f"DINOv3 建立外观模板 · {TARGET_NAMES[target]} · 原片 #{i}",
-                )
-                dino.remember(target, rgb, anchors[target, i])
+                progress(0.13, desc=f"DINOv3 建立外观模板 · {names} · 原片 #{i}")
+                dino.remember(rgb, {t: anchors[t, i] for t in masks})
         self.predictor.reset_predictor()
         return anchors, prepared
 

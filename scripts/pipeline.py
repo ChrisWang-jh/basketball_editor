@@ -15,7 +15,7 @@ from .replay import ReplayWriter
 from .rules import possession_clips
 from .sam3 import Sam3Segmenter
 from .tracking import DINO_REPO
-from .video import cut_clips, scan_video, read_frame_timestamps
+from .video import cut_clips, read_frame_timestamps, scan_video
 
 
 def progress_reporter(callback=None):

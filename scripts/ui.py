@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from .annotations import load_annotations, save_annotations
@@ -274,6 +275,7 @@ def create_interface(
         annotations = get_annotations(state, path)
         try:
             info = replace(get_info(path))
+            started = monotonic()
             output, tracks, clips = run_pipeline(
                 info,
                 annotations,
@@ -285,6 +287,7 @@ def create_interface(
                 dino_repo,
                 dino_checkpoint,
             )
+            elapsed = monotonic() - started
             video = read_video_info(output, cv2)
             replay = (video, tracks)
             gaps, urgent = ball_review(info, tracks["ball"])
@@ -292,7 +295,10 @@ def create_interface(
                 f"{name}选中 {sum(p.visible for p in tracks[target])} 帧"
                 for target, name in TARGET_NAMES.items()
             )
-            summary = f"共 {video.frame_count} 帧，{counts}。篮球使用逐帧全图检测。"
+            summary = (
+                f"共 {video.frame_count} 帧，耗时 {elapsed:.1f} 秒"
+                f"（{video.frame_count / elapsed:.1f} 帧/秒）。{counts}。篮球使用逐帧全图检测。"
+            )
             summary += (
                 f"已裁剪 {len(clips)} 段持球片段。"
                 if clips

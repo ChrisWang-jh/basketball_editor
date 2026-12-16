@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import shutil
 import subprocess
 from itertools import pairwise
@@ -228,11 +227,7 @@ def video_encoder(device, width, height):
     if not device.startswith("cuda"):
         return software
     gpu = device.partition(":")[2] or "0"
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-    if visible[0] and int(gpu) < len(visible):
-        gpu = visible[int(gpu)]
-    if not gpu.isdigit():
-        return software
+    # FFmpeg inherits CUDA_VISIBLE_DEVICES and uses the same logical indices.
     hardware = [
         "-c:v",
         "h264_nvenc",
@@ -273,36 +268,57 @@ def read_frame_timestamps(info: VideoInfo) -> None:
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         raise RuntimeError("ffprobe was not found. Install FFmpeg including ffprobe.")
-    result = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "frame=best_effort_timestamp_time:format=duration",
-            "-of",
-            "json",
-            info.path,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode:
-        raise RuntimeError(f"Could not read video timestamps: {result.stderr[-500:]}")
-    data = json.loads(result.stdout)
-    times = [
-        float(frame["best_effort_timestamp_time"])
-        for frame in data.get("frames", [])
-        if "best_effort_timestamp_time" in frame
-    ]
-    if (
-        len(times) != info.frame_count
-        or not all(math.isfinite(t) for t in times)
-        or any(a >= b for a, b in pairwise(times))
+    # Packet PTS avoids decoding the movie a third time. Reorder B-frames
+    # for presentation, and use decoded timestamps for unusual containers.
+    for kind, field in (
+        ("packet", "pts_time"),
+        ("frame", "best_effort_timestamp_time"),
     ):
+        entries = f"{kind}={field}" + (",flags" if kind == "packet" else "")
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-threads",
+                "12",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                entries,
+                "-of",
+                "json",
+                info.path,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            if kind == "packet":
+                continue
+            raise RuntimeError(
+                f"Could not read video timestamps: {result.stderr[-500:]}"
+            )
+        rows = json.loads(result.stdout).get(kind + "s", [])
+        if len(rows) != info.frame_count:
+            continue
+        try:
+            times = [float(row[field]) for row in rows]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if kind == "packet":
+            if any(
+                "D" in row["flags"] or "C" in row["flags"]
+                for row in rows
+                if "flags" in row
+            ):
+                continue
+            times.sort()
+        if all(math.isfinite(t) for t in times) and all(
+            a < b for a, b in pairwise(times)
+        ):
+            break
+    else:
         raise RuntimeError("视频时间戳缺失或不递增，请先将视频转为固定帧率后重新标注。")
     origin = times[0]
     info.frame_times = [t - origin for t in times]

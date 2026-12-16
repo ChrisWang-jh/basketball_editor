@@ -48,11 +48,12 @@ class DinoMatcher:
         tokens = self.model.forward_features(batch)["x_norm_clstoken"].float()
         return torch.nn.functional.normalize(tokens)
 
-    def remember(self, target, rgb, observation):
-        feature = self._features(rgb, [observation])[0]
-        self.templates.setdefault(target, []).append(feature)
-        if target == "ball":
-            point, mask = observation
+    def remember(self, rgb, observations):
+        features = self._features(rgb, observations.values())
+        for target, feature in zip(observations, features):
+            self.templates.setdefault(target, []).append(feature)
+        if "ball" in observations:
+            point, mask = observations["ball"]
             self.ball_colors.append(region(rgb, point)[mask].mean(axis=0))
 
     def verify(self, rgb, checks):
